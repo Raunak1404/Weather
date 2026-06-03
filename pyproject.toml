@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "weather-stgnn"
+version = "0.1.0"
+description = "Step 1/2 scaffold for ionospheric TEC ST-GNN ingestion and geomagnetic graph construction."
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "pandas",
+    "scipy",
+    "torch",
+    "torch-geometric",
+    "xarray",
+    "h5netcdf",
+    "h5py",
+    "fsspec",
+    "gcsfs",
+    "pyarrow",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
