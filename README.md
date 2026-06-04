@@ -36,7 +36,8 @@ It beats the standard "assume nothing changes" baseline by **~20–35%** at ever
   - [Does more data help? (multi-year head-to-head)](#4-does-more-data-help-multi-year-head-to-head)
   - [Does the graph earn its place? (ablation)](#5-does-the-graph-earn-its-place-horizon-scaling-ablation)
   - [Do driver inputs help? (A/B)](#6-do-solargeomagnetic-driver-inputs-help-controlled-ab)
-  - [Key findings](#7-key-findings)
+  - [Does a longer (24 h) input history extend the horizon? (A/B)](#7-does-a-longer-24-h-input-history-extend-the-horizon-history-scaling-ab)
+  - [Key findings](#8-key-findings)
 - [Installation](#-installation)
 - [Training guide](#-training-guide)
 - [Evaluation guide](#-evaluation-guide)
@@ -250,7 +251,26 @@ Selecting the drivers model by the *same* rule that chose the baseline (best val
 
 > **Takeaway:** a clean negative result. The "watch the cause, not just the effect" intuition is sound in principle, but *naively* concatenating global driver scalars to a persistence-anchored short-range model adds no skill and removes some — the residual TEC trajectory already encodes what these drivers would tell it.
 
-### 7. Key findings
+### 7. Does a longer (24 h) input history extend the horizon? (history-scaling A/B)
+
+§5 left an honest ceiling: beyond ~+3 h *neither* the graph nor the edge-free model beats persistence, because both **overshoot the 6-hour diurnal (day/night) swing** when they see only **2 h of history**. The obvious fix: let the model see a **full diurnal cycle — 24 h (96 steps)** of input. We tested it with a clean A/B that changes **only the history length** (both models trained to +6 h, hidden 96, 8 spatial layers, batch 8, seed 7, same pool): a **2 h-history control (h6)** vs a **24 h-history model (h24)**.
+
+**It works at long range — but it's a trade, not a free win.** Skill vs persistence (held-out, **+ = beats persistence**):
+
+| Held-out skill vs persistence | +1h | +2h | +3h | +4h | +6h |
+|---|---|---|---|---|---|
+| **2023-Apr quiet** — h6 → **h24** | +14 → **−25** | +6 → −14 | +15 → +14 | +18 → **+31** | +22 → **+48** |
+| **2024-Jun quiet** — h6 → **h24** | +0 → **−80** | −25 → −69 | −17 → −24 | −20 → **−1** | **−24 → +25** |
+| **2024-Jun active** — h6 → **h24** | +10 → −23 | −1 → −17 | +3 → **+11** | +3 → **+26** | +1 → **+40** |
+
+- **The long-horizon overshoot is fixed (hypothesis confirmed).** 24 h history turns the +4h…+6h *losses* into clear **wins over persistence** on both solar-max storms — the standout cell is **2024-Jun +6h quiet, which swings from −24 % (loses) to +25 % (wins)**, and active +6h from +1 % to **+40 %**.
+- **…at the cost of short range.** h24 is **worse than persistence at +1h/+2h**. Both models share the +6 h objective and differ *only* in history length, so the regression is the **24 h history itself**: the GRU's final state is dominated by the long-range diurnal context, diluting the recent-trend signal a sharp +1h needs.
+- **Crossover ≈ +3h…+4h** — below it 2 h history wins, above it 24 h history wins. **History length should match the forecast horizon;** one model can't be best at both ends.
+- **Cross-regime (2017 low-TEC) still fails** for both, but 24 h history is **~10× less catastrophic** at +6h (quiet −292 % → −26 %).
+
+> **Takeaway:** seeing a full day of history **does** remove the diurnal overshoot and extends genuine skill out to **+6 h** on solar-max storms — confirming the §5 diagnosis — but it sacrifices the +1h nowcast. The useful lever is **horizon-matched history** (short for nowcasting, long for the +4–6 h band), or a horizon-weighted loss. Full per-horizon tables: [`results/SUMMARY_h24_history.md`](results/SUMMARY_h24_history.md).
+
+### 8. Key findings
 
 > 1. **It is a genuine forecaster, not a memorizer** — it beats persistence on storms from years and solar-cycle phases it never trained on.
 > 2. **Residual forecasting is the decisive design** — it guarantees ≥0 TEC, anchors at persistence, and absorbs large magnitude-regime shifts.
@@ -258,7 +278,7 @@ Selecting the drivers model by the *same* rule that chose the baseline (best val
 > 4. **More data → robustness, not raw accuracy.** The multi-year model degrades more gracefully and generalizes to extreme unseen storms.
 > 5. **Honest weak spot:** the hardest case — a 1-hour storm forecast in an unfamiliar solar era — only marginally beats persistence (+9%).
 > 6. **The graph's value scales with horizon (controlled ablation).** It adds ~nothing at ≤1 h — an edge-free GRU + residual model is equivalent — but wins at *every* held-out horizon in the +2–4 h transport band, where plasma physically moves between cells.
-> 7. **Useful range ≈ +1 h to +3 h.** Beyond ~3 h neither model beats persistence (diurnal overshoot from only 2 h of history).
+> 7. **Useful range depends on input history (clean A/B).** With 2 h of history, skill is strongest at +15–60 min and fades by ~+3 h (the diurnal overshoot). Feeding a **full 24 h of history extends genuine skill out to +6 h** on solar-max storms (2024-Jun +6h quiet swings −24 % → **+25 %**) — but it *sacrifices* the +1h nowcast. **History length should match the forecast horizon** (Finding §7).
 > 8. **Solar/geomagnetic driver inputs did *not* help (clean A/B).** Appending five global OMNI drivers (Bz, By, Vsw, SYM-H, AE) lowered mean held-out skill from +23.8% to +4.6% and never beat the TEC-only model on any of 24 cells — the residual TEC trajectory already encodes what the drivers would say. An honest negative result, not a code bug (see Finding §6).
 
 ---
@@ -369,7 +389,7 @@ Weather/
 ## ⚠️ Limitations & honest caveats
 
 - **Approximate physics:** the continuity loss is a 2-D *horizontal* balance applied to vertically-integrated TEC; it omits vertical/field-aligned transport. It is a **regularizer**, not exact conservation.
-- **Useful horizon ≈ +1 h to +3 h.** Skill is strongest at +15–60 min; a controlled ablation extends a measurable graph benefit out to +2–4 h, but beyond ~3 h neither the graph nor the edge-free model beats persistence — the model overshoots the 6-hour diurnal swing from only 2 h of input history.
+- **Useful horizon depends on input history.** With 2 h of input, skill is strongest at +15–60 min and fades by ~+3 h (the model overshoots the 6-hour diurnal swing). Feeding a **full 24 h of history extends genuine skill to +6 h** on solar-max storms — but it regresses the +1h nowcast, so history length should match the target horizon (Findings §5, §7). Cross-regime (low-TEC 2017) still underperforms persistence at long range for both history lengths.
 - **The spatial graph only contributes at longer horizons** (see Findings §5): at ≤1 h an edge-free GRU + residual model is equivalent, so the short-range skill driver is residual forecasting, not the graph. Quantify it yourself with the `--no-graph` flag.
 - **Single-storm test windows:** generalization is shown on several individual storms; a full whole-year holdout evaluation is the natural next step.
 - **Drift/production fields are parameterized**, not assimilated from independent measurements.
@@ -385,7 +405,7 @@ Open directions, in rough priority order:
 
 1. **Give the drivers a way to matter.** The flat global broadcast can only shift the mean field (already handled by the anchor). Try (a) *spatially-resolved* driver coupling — modulate each global driver by per-node solar-zenith / magnetic-local-time so it carries a *where*, not just a *when*; (b) robust driver normalization (winsorize / arcsinh) so superstorm SYM-H/AE spikes don't enter the GRU at ±20σ; (c) reserving drivers for the **+2–6 h** band where the recent-TEC trajectory is a weaker predictor.
 2. **Whole-year holdout.** Replace single-storm test windows with full held-out years (2023 + 2024) for a stronger generalization claim.
-3. **Longer input history.** 24 h of history (vs 2 h) to stop the diurnal overshoot that caps the useful horizon at ~+3 h.
+3. ✅ **Longer input history — done (Finding §7).** 24 h of history (vs 2 h) *does* stop the diurnal overshoot and extends genuine skill to **+6 h** on solar-max storms — but it trades away the +1h nowcast. Next: a **horizon-weighted loss** or **multi-resolution history** (15-min recent + hourly older) so a single model keeps *both* the short- and long-horizon skill.
 4. **Assimilated drift/production fields** instead of the parameterized empirical ones in the physics loss.
 
 <details>
