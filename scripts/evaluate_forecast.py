@@ -32,6 +32,7 @@ from weather_stgnn.data_pipeline import (
     dataset_timestamps,
     label_indices_by_blocks,
     load_jpld_raw_files,
+    load_omni_drivers,
     valid_sequential_anchor_indices,
 )
 from weather_stgnn.events import build_event_blocks, load_kp_event_catalog, split_event_blocks
@@ -47,6 +48,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--event-catalog", default="data/real_subset/events/events.csv")
     parser.add_argument("--spatial-stride", type=int, default=5)
     parser.add_argument("--max-time-steps-per-file", type=int, default=96)
+    parser.add_argument(
+        "--driver-vars", nargs="*", default=[], metavar="NAME",
+        help="OMNI driver channels to append after TEC. MUST match the set/order used to train the checkpoint. "
+             "Choices: bz by bx vsw vx vy vz ae al au sym_h sym_d asy_d.",
+    )
+    parser.add_argument("--omniweb-dir", default="data/real_subset/omniweb", help="Directory holding the pre-aligned omniweb_*_15min.csv driver files.")
     parser.add_argument("--history-steps", type=int, default=8)
     parser.add_argument("--future-steps", type=int, default=4)
     parser.add_argument("--hidden-channels", type=int, default=64)
@@ -54,6 +61,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--cadence-minutes", type=int, default=15)
     parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--no-graph", action="store_true", help="Ablation: feed empty edges (no message passing). Must match how the checkpoint was trained.")
     return parser.parse_args()
 
 
@@ -72,9 +80,10 @@ def _build_blocks(timestamps, all_indices, catalog, cadence_minutes):
 
 def _make_dataset(args, files):
     ds = load_jpld_raw_files(files, spatial_stride=args.spatial_stride, max_time_steps_per_file=args.max_time_steps_per_file)
+    ds = load_omni_drivers(ds, args.driver_vars, omniweb_dir=args.omniweb_dir)
     timestamps = dataset_timestamps(ds, "nepochs")
     cfg = TemporalSnapshotConfig(
-        target_var="tecmap", driver_vars=(),
+        target_var="tecmap", driver_vars=tuple(args.driver_vars),
         history_steps=args.history_steps, forecast_steps=args.future_steps, time_dim="nepochs",
     )
     all_indices = valid_sequential_anchor_indices(timestamps, history_steps=args.history_steps, forecast_steps=args.future_steps)
@@ -83,12 +92,14 @@ def _make_dataset(args, files):
     return ds, timestamps, cfg, all_indices, blocks
 
 
-def _evaluate(model, loader, future_steps, cadence_minutes):
+def _evaluate(model, loader, future_steps, cadence_minutes, no_graph=False):
     agg = {c: {"model": [[] for _ in range(future_steps)], "persist": [[] for _ in range(future_steps)]} for c in ("quiet", "active")}
     pred_min, pred_max, negatives, total = float("inf"), float("-inf"), 0, 0
     with torch.no_grad():
         for data in loader:
-            pred = model(data.x, data.edge_index, data.edge_weight)
+            edge_index = data.edge_index.new_empty((2, 0)) if no_graph else data.edge_index
+            edge_weight = None if no_graph else data.edge_weight
+            pred = model(data.x, edge_index, edge_weight)
             categories = data.interval_category
             categories = [categories] if isinstance(categories, str) else categories
             num_nodes = pred.size(0) // len(categories)
@@ -120,11 +131,6 @@ def _evaluate(model, loader, future_steps, cadence_minutes):
 
 def main() -> None:
     args = parse_args()
-    model = IonosphereSTGNN(input_features=1, future_steps=args.future_steps, hidden_channels=args.hidden_channels, spatial_layers=args.spatial_layers)
-    checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
-    model.load_state_dict(checkpoint["model_state_dict"])
-    model.eval()
-    print(f"loaded {args.checkpoint} (epoch {checkpoint.get('epoch', '?')})\n")
 
     if args.eval_glob:
         files = sorted(glob.glob(args.eval_glob))
@@ -151,8 +157,32 @@ def main() -> None:
         velocity_config=VelocityFieldConfig(fallback_model="empirical", constant_velocity=(0.0, 100.0)),
     )
     loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False)
+
+    # Build the model with the ACTUAL feature count (TEC + drivers), inferred
+    # from a sample, instead of hard-coding 1. The checkpoint's feature_mean/std
+    # buffers are position-dependent, so --driver-vars must match training.
+    input_features = int(dataset[0].x.size(-1))
+    checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+    ckpt_features = checkpoint["model_state_dict"].get("feature_mean")
+    if ckpt_features is not None and ckpt_features.numel() != input_features:
+        raise ValueError(
+            f"checkpoint was trained with {ckpt_features.numel()} input feature(s) but the current "
+            f"--driver-vars give {input_features} (TEC + {len(args.driver_vars)} driver(s)). "
+            "Pass the same --driver-vars, in the same order, used during training."
+        )
+    model = IonosphereSTGNN(
+        input_features=input_features, future_steps=args.future_steps,
+        hidden_channels=args.hidden_channels, spatial_layers=args.spatial_layers,
+    )
+    model.load_state_dict(checkpoint["model_state_dict"])
+    model.eval()
+    print(f"loaded {args.checkpoint} (epoch {checkpoint.get('epoch', '?')}) | "
+          f"input_features={input_features} drivers={list(args.driver_vars)}\n")
+
     print(f"samples={len(dataset)} labels={pd.Series(labels).value_counts().to_dict()}\n")
-    _evaluate(model, loader, args.future_steps, args.cadence_minutes)
+    if args.no_graph:
+        print(">>> ABLATION: --no-graph set; spatial convs receive empty edges (no message passing).\n")
+    _evaluate(model, loader, args.future_steps, args.cadence_minutes, args.no_graph)
 
 
 if __name__ == "__main__":

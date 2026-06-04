@@ -22,6 +22,7 @@ from weather_stgnn.data_pipeline import (
     download_real_smoke_subset,
     label_indices_by_blocks,
     load_jpld_raw_files,
+    load_omni_drivers,
     valid_sequential_anchor_indices,
 )
 from weather_stgnn.events import build_event_blocks, load_kp_event_catalog, split_event_blocks
@@ -44,6 +45,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--download-real-smoke-subset", action="store_true", help="Download three small public raw JPLD days and events.csv.")
     parser.add_argument("--spatial-stride", type=int, default=5, help="Downsample raw 180x360 grid by this stride; 5 gives 36x72.")
     parser.add_argument("--max-time-steps-per-file", type=int, default=96, help="Limit time steps per raw daily file for smoke runs.")
+    parser.add_argument(
+        "--driver-vars", nargs="*", default=[], metavar="NAME",
+        help="OMNI solar-wind/geomagnetic driver channels to append after TEC (which stays feature 0). "
+             "Choices: bz by bx vsw vx vy vz ae al au sym_h sym_d asy_d. Empty (default) = TEC-only baseline.",
+    )
+    parser.add_argument("--omniweb-dir", default="data/real_subset/omniweb", help="Directory holding the pre-aligned omniweb_*_15min.csv driver files.")
     parser.add_argument("--max-samples-per-split", type=int, default=8)
     parser.add_argument("--history-steps", type=int, default=4)
     parser.add_argument("--future-steps", type=int, default=2)
@@ -52,6 +59,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--hidden-channels", type=int, default=32)
     parser.add_argument("--spatial-layers", type=int, default=4, help="Number of graph-conv layers in model.")
     parser.add_argument("--conv-type", choices=("graphconv", "gcn"), default="graphconv", help="Spatial conv operator.")
+    parser.add_argument("--no-graph", action="store_true", help="Ablation: feed empty edges so the spatial convs do no message passing (GRU + residual only). Isolates the graph's contribution.")
     parser.add_argument("--output-activation", choices=("softplus", "relu", "none"), default="relu", help="Force non-negative TEC output.")
     parser.add_argument("--no-residual-forecast", dest="residual_forecast", action="store_false", help="Predict the absolute TEC field instead of a delta from the last frame.")
     parser.set_defaults(residual_forecast=True)
@@ -84,6 +92,12 @@ def main() -> None:
         spatial_stride=args.spatial_stride,
         max_time_steps_per_file=args.max_time_steps_per_file,
     )
+    # Merge any requested solar/geomagnetic drivers as time-only data variables,
+    # aligned to the 15-min nepochs cadence. They become extra input channels
+    # (after TEC) via TemporalSnapshotConfig.driver_vars below.
+    ds = load_omni_drivers(ds, args.driver_vars, omniweb_dir=args.omniweb_dir)
+    if args.driver_vars:
+        print(f"drivers merged ({len(args.driver_vars)}): {list(args.driver_vars)}")
     timestamps = dataset_timestamps(ds, "nepochs")
     spatial_shape = (int(ds.sizes["nlats"]), int(ds.sizes["nlons"]))
     if spatial_shape[0] < 36 or spatial_shape[1] < 72:
@@ -93,7 +107,7 @@ def main() -> None:
         )
     cfg = TemporalSnapshotConfig(
         target_var="tecmap",
-        driver_vars=(),
+        driver_vars=tuple(args.driver_vars),
         history_steps=args.history_steps,
         forecast_steps=args.future_steps,
         time_dim="nepochs",
@@ -168,6 +182,8 @@ def main() -> None:
     # Device selection
     device = torch.device("cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu"))
     print(f"Using device: {device}")
+    if args.no_graph:
+        print(">>> ABLATION: --no-graph set; spatial convs receive empty edges (no message passing).")
 
     first = train_data[0]
     model = IonosphereSTGNN(
@@ -219,8 +235,8 @@ def main() -> None:
 
     for epoch in range(args.epochs):
         current_lambda = physics_scheduler.value(epoch)
-        train_metrics = run_train_epoch(model, train_loader, optimizer, criterion, current_lambda, device)
-        vs = evaluate(model, valid_loader, criterion, current_lambda, device)
+        train_metrics = run_train_epoch(model, train_loader, optimizer, criterion, current_lambda, device, args.no_graph)
+        vs = evaluate(model, valid_loader, criterion, current_lambda, device, args.no_graph)
         lr_scheduler.step()
 
         print(
@@ -245,13 +261,28 @@ def main() -> None:
         )
 
 
-def run_train_epoch(model, loader, optimizer, criterion, lambda_physics: float, device: torch.device) -> dict[str, float]:
+def edges_for(data, no_graph: bool):
+    """Return the edges the model should see.
+
+    With ``no_graph`` we hand the convs an empty edge list (same device/dtype),
+    so each GraphConv layer reduces to a per-node transform and no information
+    flows between grid points. Everything else -- GRU, residual head, the
+    grid-based physics loss -- is untouched, so this isolates exactly the graph's
+    contribution.
+    """
+
+    if no_graph:
+        return data.edge_index.new_empty((2, 0)), None
+    return data.edge_index, data.edge_weight
+
+
+def run_train_epoch(model, loader, optimizer, criterion, lambda_physics: float, device: torch.device, no_graph: bool = False) -> dict[str, float]:
     model.train()
     agg = {"total": [], "mse": [], "physics": []}
     for data in loader:
         data = data.to(device)
         optimizer.zero_grad(set_to_none=True)
-        pred = model(data.x, data.edge_index, data.edge_weight)
+        pred = model(data.x, *edges_for(data, no_graph))
         loss, components = criterion(
             pred, data.y, data=data, lambda_physics=lambda_physics, return_components=True
         )
@@ -265,14 +296,14 @@ def run_train_epoch(model, loader, optimizer, criterion, lambda_physics: float, 
 
 
 @torch.no_grad()
-def evaluate(model, loader, criterion, lambda_physics: float, device: torch.device) -> dict[str, float]:
+def evaluate(model, loader, criterion, lambda_physics: float, device: torch.device, no_graph: bool = False) -> dict[str, float]:
     model.eval()
     metrics = stratified_metric_bucket()
     persistence = stratified_metric_bucket()
     diag = {"mse": [], "physics": [], "residual_rms": [], "divergence_rms": [], "d_ne_dt_rms": []}
     for data in loader:
         data = data.to(device)
-        pred = model(data.x, data.edge_index, data.edge_weight)
+        pred = model(data.x, *edges_for(data, no_graph))
         _, components = criterion(
             pred, data.y, data=data, lambda_physics=lambda_physics, return_components=True
         )

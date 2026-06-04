@@ -7,7 +7,7 @@
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![PyTorch](https://img.shields.io/badge/PyTorch-2.x-EE4C2C?logo=pytorch&logoColor=white)
 ![PyG](https://img.shields.io/badge/PyTorch_Geometric-2.7-3C2179)
-![Tests](https://img.shields.io/badge/tests-28_passing-2ea44f)
+![Tests](https://img.shields.io/badge/tests-35_passing-2ea44f)
 ![Status](https://img.shields.io/badge/status-research_prototype-blue)
 
 </div>
@@ -34,12 +34,15 @@ It beats the standard "assume nothing changes" baseline by **~20–35%** at ever
   - [Forecast skill vs persistence](#2-forecast-skill-vs-persistence)
   - [Generalization to unseen storms & years](#3-generalization-to-unseen-storms--years)
   - [Does more data help? (multi-year head-to-head)](#4-does-more-data-help-multi-year-head-to-head)
-  - [Key findings](#5-key-findings)
+  - [Does the graph earn its place? (ablation)](#5-does-the-graph-earn-its-place-horizon-scaling-ablation)
+  - [Do driver inputs help? (A/B)](#6-do-solargeomagnetic-driver-inputs-help-controlled-ab)
+  - [Key findings](#7-key-findings)
 - [Installation](#-installation)
 - [Training guide](#-training-guide)
 - [Evaluation guide](#-evaluation-guide)
 - [Project structure](#-project-structure)
 - [Limitations & honest caveats](#-limitations--honest-caveats)
+- [Roadmap](#-roadmap)
 - [Data access & reproducibility](#-data-access--reproducibility)
 - [Acknowledgements](#-acknowledgements)
 
@@ -209,13 +212,54 @@ A second model was trained on a **storm-slice across 2010–2022** (429 days, **
 
 **Verdict:** more data produced **comparable peak accuracy** but a **more robust** model — it has no collapse points (note the 2024 model decaying to +15% on long-range quiet, where the multi-year model holds +21%), and it handled the extreme **Gannon G5** storm it had never seen (predicting up to **202 TECU** despite a training-set average of only ~10 TECU). *Representativeness and robustness improved; raw accuracy on familiar storms did not change much.*
 
-### 5. Key findings
+### 5. Does the graph earn its place? (horizon-scaling ablation)
+
+A natural question for any GNN: does the spatial graph actually contribute, or is the skill coming from the per-node temporal model + the residual anchor? We tested it directly with a `--no-graph` flag that feeds the spatial convolutions an **empty edge list** — each `GraphConv` collapses to a per-node transform, while the GRU, residual head and physics loss are untouched, so *only* the message passing is removed. We retrained an otherwise-identical model and compared per-horizon skill on the same held-out storms.
+
+The graph's value **scales with forecast horizon**:
+
+| Held-out skill vs persistence<br/>(avg of unseen 2023-Apr + 2024-Jun, quiet+active) | No-graph | **Graph** | Graph's edge |
+|---|---|---|---|
+| +1 h | +16% | +21% | +4.5 |
+| +2 h | +7%  | +20% | +12 |
+| +3 h | −1%  | +9%  | +10 |
+| +4 h | −19% | −5%  | +14 |
+| +6 h | −29% | −23% | +6 |
+
+- **At ≤1 h the graph is neutral** — the edge-free model is marginally *better*. Over 15–60 min plasma barely moves between 5° cells, so neighbours add nothing; the short-range skill comes from the **residual GRU**, not the graph.
+- **At +2–4 h the graph is decisive** — it wins at *every* held-out horizon (24/24 cells), biggest in the "transport" band where the day/night terminator and storm plasma have moved far enough to carry information across cells. (For this regime the model was trained to +6 h with 8 spatial layers, giving message passing the longitudinal reach to exploit it.)
+- **Honest ceiling:** beyond ~+3 h *neither* model beats persistence — both overshoot the large 6-hour diurnal swing from only 2 h of input history. The useful-and-graph-significant window is ≈ **+1 h to +3 h**.
+
+> **Takeaway:** the graph is not decoration, but it is not the short-range engine either. Its contribution emerges exactly at the horizons where the underlying physics (plasma transport) makes spatial coupling matter — the continuity equation predicts *where* the graph should help, and the ablation confirms it.
+
+### 6. Do solar/geomagnetic driver inputs help? (controlled A/B)
+
+The model sees only TEC (the *effect*), never the solar-wind / geomagnetic **drivers** (the *cause*). The obvious hypothesis: feeding it the drivers should add new information, especially during storms and at longer horizons. We tested it with a clean A/B — the **identical** training recipe (hidden=96, history=8, +15…+60 min, λ=0.05, lr=1e-3, 60 epochs, seed=7, same 2024 pool, *identical* 400/292 split) plus five storm-relevant channels from the project's pre-aligned 15-min OMNIWeb product: **IMF Bz & By, solar-wind speed, SYM-H (high-cadence Dst), and AE**. TEC stays feature 0 for the residual anchor; drivers are appended after it. Both models were scored on the three held-out storms.
+
+**The drivers made the model worse — everywhere.** Mean skill vs persistence across all 24 held-out cells (quiet+active × 4 horizons × 3 storms):
+
+| Model | Mean held-out skill | Beats TEC-only | Below persistence |
+|---|---|---|---|
+| **TEC-only** (`multistorm_run` ep27) | **+23.8%** | — | 0 / 24 cells |
+| +drivers (ep36, most-converged) | +4.6% | 0 / 24 cells | 6 / 24 cells |
+| +drivers (ep7, best-val-MAPE) | −0.0% | 0 / 24 cells | (worse) |
+
+Selecting the drivers model by the *same* rule that chose the baseline (best validation MAPE) lands on an early, underfit epoch (7); even the most-converged epoch (36), taking the *better* of the two at every cell, never beats TEC-only and drops below persistence in 6 cells. The damage is **largest on ACTIVE/storm intervals** — the exact regime predicted to gain — with 2017-Sep active (n=812) collapsing to **−43%** at +15 min. Drivers also hurt *in-distribution* (best val MAPE 10.2/12.3 vs 9.0/10.5) and **destabilized training** (8 epochs with val MAPE > 15% vs 0 for TEC-only).
+
+**Why (interpretation):** (1) residual forecasting already anchors on the last TEC frame, which is the time-integral of every driver up to now — so at ≤1 h the drivers add little *new* signal; (2) the drivers are **global scalars broadcast identically to all 2,592 nodes**, so they can only shift the global level (already handled by the persistence anchor), not say *where* TEC will change; (3) the Gannon G5 in the training window pushes z-scored SYM-H/AE to ±10–24σ, which the GRU overfits. Full per-horizon tables and next-step ideas (spatially-resolved drivers, robust normalization, +2–6 h horizons) are in [`results/SUMMARY_drivers_vs_teconly.md`](results/SUMMARY_drivers_vs_teconly.md). Reproduce with `--driver-vars bz by vsw sym_h ae` on `scripts/train.py` / `scripts/evaluate_forecast.py`.
+
+> **Takeaway:** a clean negative result. The "watch the cause, not just the effect" intuition is sound in principle, but *naively* concatenating global driver scalars to a persistence-anchored short-range model adds no skill and removes some — the residual TEC trajectory already encodes what these drivers would tell it.
+
+### 7. Key findings
 
 > 1. **It is a genuine forecaster, not a memorizer** — it beats persistence on storms from years and solar-cycle phases it never trained on.
 > 2. **Residual forecasting is the decisive design** — it guarantees ≥0 TEC, anchors at persistence, and absorbs large magnitude-regime shifts.
 > 3. **Physics holds:** predictions are always non-negative and physically scaled (up to ~200 TECU in extreme storms); the continuity residual stays well-behaved during training.
 > 4. **More data → robustness, not raw accuracy.** The multi-year model degrades more gracefully and generalizes to extreme unseen storms.
 > 5. **Honest weak spot:** the hardest case — a 1-hour storm forecast in an unfamiliar solar era — only marginally beats persistence (+9%).
+> 6. **The graph's value scales with horizon (controlled ablation).** It adds ~nothing at ≤1 h — an edge-free GRU + residual model is equivalent — but wins at *every* held-out horizon in the +2–4 h transport band, where plasma physically moves between cells.
+> 7. **Useful range ≈ +1 h to +3 h.** Beyond ~3 h neither model beats persistence (diurnal overshoot from only 2 h of history).
+> 8. **Solar/geomagnetic driver inputs did *not* help (clean A/B).** Appending five global OMNI drivers (Bz, By, Vsw, SYM-H, AE) lowered mean held-out skill from +23.8% to +4.6% and never beat the TEC-only model on any of 24 cells — the residual TEC trajectory already encodes what the drivers would say. An honest negative result, not a code bug (see Finding §6).
 
 ---
 
@@ -226,7 +270,7 @@ git clone https://github.com/Raunak1404/Weather.git
 cd Weather
 pip install -e .          # installs the weather_stgnn package + dependencies
 pip install -e ".[dev]"   # also installs pytest
-pytest -q                 # 28 tests should pass
+pytest -q                 # 35 tests should pass
 ```
 
 Requires Python ≥ 3.10. Runs on CPU, CUDA, or Apple Silicon (MPS) — the device is auto-selected.
@@ -268,6 +312,8 @@ Each epoch logs train MSE, physics residual, and **validation MAPE vs persistenc
 | `--spatial-stride` | 5 | grid downsample (5 → 36×72 = 2,592 nodes) |
 | `--hidden-channels` / `--spatial-layers` | 64 / 4 | model width / number of GraphConv layers |
 | `--conv-type` | `graphconv` | `graphconv` or `gcn` |
+| `--no-graph` | (off) | ablation: empty edges → no message passing (GRU + residual only) |
+| `--driver-vars` | (none) | OMNI driver channels appended after TEC, e.g. `bz by vsw sym_h ae` (choices: bz by bx vsw vx vy vz ae al au sym_h sym_d asy_d). Must match between train & eval. |
 | `--lambda-physics` | 0.05 | strength of the physics regularizer |
 | `--lambda-warmup-epochs` / `--lambda-ramp-epochs` | 5 / 10 | physics-loss schedule |
 | `--no-residual-forecast` | (off) | predict the absolute field instead of a delta |
@@ -293,6 +339,8 @@ python scripts/evaluate_forecast.py \
 ```
 
 Output reports, for each of +15/+30/+45/+60 min: model MAPE, persistence MAPE, **skill (%)**, plus the prediction range and a check that no prediction is negative.
+
+> For a checkpoint trained **with drivers**, pass the *same* `--driver-vars` (in the same order) at evaluation — e.g. `--driver-vars bz by vsw sym_h ae`. The feature-normalization buffers are position-dependent, and the script will refuse to load a checkpoint whose feature count doesn't match.
 
 ---
 
@@ -321,11 +369,105 @@ Weather/
 ## ⚠️ Limitations & honest caveats
 
 - **Approximate physics:** the continuity loss is a 2-D *horizontal* balance applied to vertically-integrated TEC; it omits vertical/field-aligned transport. It is a **regularizer**, not exact conservation.
-- **Short horizons only:** evaluated to +1 hour. The hardest case (1-hour storm forecast in an unfamiliar solar era) only marginally beats persistence.
+- **Useful horizon ≈ +1 h to +3 h.** Skill is strongest at +15–60 min; a controlled ablation extends a measurable graph benefit out to +2–4 h, but beyond ~3 h neither the graph nor the edge-free model beats persistence — the model overshoots the 6-hour diurnal swing from only 2 h of input history.
+- **The spatial graph only contributes at longer horizons** (see Findings §5): at ≤1 h an edge-free GRU + residual model is equivalent, so the short-range skill driver is residual forecasting, not the graph. Quantify it yourself with the `--no-graph` flag.
 - **Single-storm test windows:** generalization is shown on several individual storms; a full whole-year holdout evaluation is the natural next step.
 - **Drift/production fields are parameterized**, not assimilated from independent measurements.
+- **Solar/geomagnetic drivers, as global scalars, don't help short-range** (Findings §6): a controlled A/B with five OMNI channels *reduced* skill. Drivers would need spatial coupling and/or longer horizons to contribute — adding them naively is a trap.
 
 ---
+
+## 🧭 Roadmap
+
+✅ **Driver-input experiment — done (and it's a negative result, see [Finding §6](#6-do-solargeomagnetic-driver-inputs-help-controlled-ab)).** The hypothesis was that feeding the model the solar/geomagnetic *drivers* (the cause) on top of TEC (the effect) would help, especially storm-time. A clean A/B with five OMNI channels (IMF Bz/By, solar-wind speed, SYM-H, AE) **lowered** mean held-out skill (+23.8% → +4.6%) and never beat the TEC-only model — the persistence-anchored residual already encodes what global drivers would say. Full report: [`results/SUMMARY_drivers_vs_teconly.md`](results/SUMMARY_drivers_vs_teconly.md). The ingestion (`load_omni_drivers`) and `--driver-vars` CLI are in place for follow-ups.
+
+Open directions, in rough priority order:
+
+1. **Give the drivers a way to matter.** The flat global broadcast can only shift the mean field (already handled by the anchor). Try (a) *spatially-resolved* driver coupling — modulate each global driver by per-node solar-zenith / magnetic-local-time so it carries a *where*, not just a *when*; (b) robust driver normalization (winsorize / arcsinh) so superstorm SYM-H/AE spikes don't enter the GRU at ±20σ; (c) reserving drivers for the **+2–6 h** band where the recent-TEC trajectory is a weaker predictor.
+2. **Whole-year holdout.** Replace single-storm test windows with full held-out years (2023 + 2024) for a stronger generalization claim.
+3. **Longer input history.** 24 h of history (vs 2 h) to stop the diurnal overshoot that caps the useful horizon at ~+3 h.
+4. **Assimilated drift/production fields** instead of the parameterized empirical ones in the physics loss.
+
+<details>
+<summary><b>Original driver-experiment handoff prompt (completed — kept for provenance)</b></summary>
+
+```
+# Task: Add solar/geomagnetic DRIVER inputs to the ionospheric TEC ST-GNN and test if they improve accuracy
+
+## Orientation (read first)
+- Project: /Users/raunaksaxena/Documents/Weather, package weather_stgnn. A physics-informed
+  spatio-temporal GNN that forecasts ionospheric Total Electron Content (TEC) up to ~1h ahead.
+- BEFORE coding, read for context: the auto-memory notes (MEMORY.md + the two weather-stgnn-*.md
+  files) and src/weather_stgnn/{data_ingestion,data_pipeline,model,training,loss}.py plus
+  scripts/{train,evaluate_forecast}.py.
+- Current state: the model uses ONE input feature (TEC itself). It beats a persistence baseline by
+  ~20-40% at +15min..+1h on held-out storms, but only "watches the effect" (TEC), never the "cause"
+  (the Sun). A controlled ablation showed the graph helps only at +2-4h; beyond ~3h nothing beats
+  persistence because the model overshoots the diurnal swing from only 2h of history.
+
+## Goal & hypothesis
+Add solar-wind / geomagnetic DRIVER variables as extra input channels so the model sees the physical
+drivers of TEC, not just TEC. Hypothesis: improves skill, especially during ACTIVE (storm) periods
+and at longer horizons. Biggest expected accuracy lever.
+
+## Drivers (start with ~5-6, storm-relevant), all GLOBAL scalars per timestep
+IMF Bz (GSM), solar wind speed (Vsw), solar wind dynamic pressure, F10.7 solar flux, Kp, Dst/SYM-H.
+
+## Data
+- Source: NASA OMNI / OMNIWeb (covers all years incl. the 2017/2023/2024 test windows).
+- FIRST list the project's public bucket for an existing aligned "omniweb" product (prefer it):
+    BASE="https://nasa-radiant-data.s3.amazonaws.com/helioai-datasets/ionosphere-data-public"
+    curl -s "$BASE/../?list-type=2&prefix=helioai-datasets/ionosphere-data-public/" | head
+  then drill into the omniweb prefix. Fallback: download OMNI from NASA OMNIWeb / CDAWeb directly.
+  Kp is also already in data/real_subset/events/events.csv.
+- Align drivers to the 15-min TEC cadence (nepochs): resample/interpolate to 15min, interpolate small
+  gaps, leave NaN for big gaps (impute_missing_linear + masks handle NaNs safely).
+
+## Required code changes (minimal — pipeline already supports drivers)
+1. Driver loader in data_pipeline.py: load OMNI drivers, resample to 15min, MERGE as time-only data
+   variables onto the dataset from load_jpld_raw_files (which currently keeps only ds[["tecmap"]]).
+   _driver_window_to_node_features will broadcast each [time] variable to all nodes automatically.
+2. scripts/train.py and scripts/evaluate_forecast.py: add a --driver-vars CLI arg (list), pass into
+   TemporalSnapshotConfig(driver_vars=...), and call the new driver loader so drivers are on the dataset.
+3. evaluate_forecast.py currently HARD-CODES input_features=1 when building the model — change it to use
+   the real feature count (1 + n_drivers), inferred from a sample or a CLI arg. Training already auto-
+   detects features via first.x.size(-1), and compute_feature_stats handles any count, so the MODEL
+   class needs NO change.
+
+## Hard constraints / gotchas (do not violate)
+- TEC (tecmap) MUST stay feature index 0 — the residual forecast anchors on target_feature_index=0.
+  include_target_history=True already puts it first; keep it that way.
+- driver_vars ORDER must be identical between training and evaluation (feature_mean/std buffers are
+  position-dependent).
+- NO future leakage: drivers may only use values within the input history window (<= anchor time),
+  never the forecast window. Keep drivers as INPUT features only.
+- Keep intact: residual forecasting, ReLU non-negative output, the leakage-safe event-block split, the
+  grid physics loss. Don't regress the 28 passing tests; add tests for driver ingestion (shape,
+  ordering, alignment, no-leakage).
+
+## Experiment (clean A/B to isolate the driver effect)
+- Baseline (already trained): checkpoints/multistorm_run/checkpoint_epoch_27.pt — TEC-only, hidden=96,
+  history=8, future=4, stride=5, 60 epochs, seed=7, on data/real_subset/jpld/raw/2024/*.nc.gz.
+- New run: SAME recipe + --driver-vars ..., save to checkpoints/multistorm_drivers/, log to
+  logs/multistorm_drivers.log.
+- Compare BOTH with scripts/evaluate_forecast.py (per-horizon skill vs persistence, quiet/active) on
+  the held-out sets the model never trained on: data/real_subset/jpld/{test_2023_apr,holdout_june_2024,
+  test_2017_sep}/. Ensure the driver loader covers those time ranges. Watch train vs val MSE.
+
+## Success criteria
+The driver model should beat BOTH (a) persistence AND (b) the TEC-only multistorm_run model — report
+per-horizon, quiet-vs-active skill deltas. Largest win expected on ACTIVE intervals and longer horizons.
+If it helps, repeat with 2-3 seeds. Report results HONESTLY even if drivers don't help.
+
+## Logistics
+- Runs on Apple Silicon (MPS), auto-detected. Use background runs; this shell is zsh, so pass globs
+  INLINE on the command line (do NOT build args in a quoted variable — it won't word-split/glob-expand).
+- Commit author: Raunak1404, and do NOT add a Claude co-author trailer.
+- Deliverables: driver loader + CLI wiring + tests, the trained multistorm_drivers checkpoint, and a
+  short written TEC-only vs +drivers comparison (per-horizon, quiet/active) on the 3 held-out sets.
+```
+
+</details>
 
 ## 🔄 Data access & reproducibility
 

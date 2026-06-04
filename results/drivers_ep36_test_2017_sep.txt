@@ -1,0 +1,17 @@
+HELD-OUT evaluation on 11 files: 2017-09-03..2017-09-13
+loaded checkpoints/multistorm_drivers/checkpoint_epoch_36.pt (epoch 35) | input_features=6 drivers=['bz', 'by', 'vsw', 'sym_h', 'ae']
+
+samples=1045 labels={'active': 812, 'quiet': 233}
+
+prediction range: [0.00, 93.47] TECU; negative predictions: 0/10834560
+Per-horizon MAPE (model vs persistence):
+  quiet (n=233):
+    + 15min  model= 4.145%  persist= 5.223%  skill=+20.6%
+    + 30min  model= 7.943%  persist= 9.900%  skill=+19.8%
+    + 45min  model=11.556%  persist=14.111%  skill=+18.1%
+    + 60min  model=15.531%  persist=18.072%  skill=+14.1%
+  active (n=812):
+    + 15min  model= 9.104%  persist= 6.371%  skill=-42.9%
+    + 30min  model=14.847%  persist=12.271%  skill=-21.0%
+    + 45min  model=20.391%  persist=17.934%  skill=-13.7%
+    + 60min  model=25.518%  persist=23.404%  skill= -9.0%

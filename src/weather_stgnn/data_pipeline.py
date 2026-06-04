@@ -4,6 +4,7 @@ import gzip
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Sequence
 from urllib.request import urlretrieve
 
 import numpy as np
@@ -19,6 +20,48 @@ from weather_stgnn.geomagnetic_graph import GeomagneticGraph
 
 PUBLIC_S3_HTTPS_BASE = "https://nasa-radiant-data.s3.amazonaws.com/helioai-datasets/ionosphere-data-public"
 EVENTS_CSV_URL = "https://raw.githubusercontent.com/FrontierDevelopmentLab/2025-HL-Ionosphere-dataset/main/scripts/events/events.csv"
+
+# Pre-aligned NASA OMNI / OMNIWeb solar-wind & geomagnetic driver products that
+# ship alongside the JPLD TEC maps in the same public bucket, already resampled
+# to the identical 15-minute cadence and spanning 2010-05 .. 2024-08 (so they
+# cover every held-out TEC test window). Missing samples are stored as NaN, not
+# fill sentinels, so `impute_missing_linear` + masks handle gaps safely.
+OMNIWEB_S3_PREFIX = f"{PUBLIC_S3_HTTPS_BASE}/omniweb"
+OMNIWEB_FILES = {
+    "indices": "omniweb_indices_15min.csv",
+    "magnetic_field": "omniweb_magnetic_field_15min.csv",
+    "solar_wind": "omniweb_solar_wind_15min.csv",
+}
+OMNIWEB_TIME_COLUMN = "all__dates_datetime__"
+
+# Friendly driver name -> (source file key, raw OMNIWeb column). These global
+# scalars are broadcast to every node by `_driver_window_to_node_features`.
+OMNI_DRIVER_SPECS: dict[str, tuple[str, str]] = {
+    # Interplanetary magnetic field (GSE). Southward Bz is the canonical
+    # storm-coupling trigger; By/Bx complete the vector.
+    "bz": ("magnetic_field", "omniweb__bz_gse__[nT]"),
+    "by": ("magnetic_field", "omniweb__by_gse__[nT]"),
+    "bx": ("magnetic_field", "omniweb__bx_gse__[nT]"),
+    # Solar wind bulk flow.
+    "vsw": ("solar_wind", "omniweb__speed__[km/s]"),
+    "vx": ("solar_wind", "omniweb__vx_velocity__[km/s]"),
+    "vy": ("solar_wind", "omniweb__vy_velocity__[km/s]"),
+    "vz": ("solar_wind", "omniweb__vz_velocity__[km/s]"),
+    # Geomagnetic activity indices. SYM-H is the high-cadence Dst (ring-current
+    # / storm main-phase intensity); AE/AL/AU track the auroral electrojets.
+    "ae": ("indices", "omniweb__ae_index__[nT]"),
+    "al": ("indices", "omniweb__al_index__[nT]"),
+    "au": ("indices", "omniweb__au_index__[nT]"),
+    "sym_h": ("indices", "omniweb__sym_h__[nT]"),
+    "sym_d": ("indices", "omniweb__sym_d__[nT]"),
+    "asy_d": ("indices", "omniweb__asy_d__[nT]"),
+}
+
+# Default storm-relevant driver set used for the +drivers A/B experiment: IMF
+# (Bz, By), solar-wind speed, ring current (SYM-H), and auroral activity (AE).
+# All are high-cadence (15-min) and complete (zero NaN) across the train and the
+# three held-out windows, so each carries real within-window temporal signal.
+DEFAULT_DRIVER_VARS: tuple[str, ...] = ("bz", "by", "vsw", "sym_h", "ae")
 
 
 @dataclass(frozen=True)
@@ -136,6 +179,100 @@ def _jpld_chrono_key(path: str | Path) -> tuple:
         return (9999, 9999, 9999, str(path))
     doy, sub, yy = int(match.group(1)), int(match.group(2)), int(match.group(3))
     return (2000 + yy, doy, sub, str(path))
+
+
+def load_omni_drivers(
+    ds: xr.Dataset,
+    driver_vars: Sequence[str],
+    *,
+    omniweb_dir: str | Path | None = "data/real_subset/omniweb",
+    time_dim: str = "nepochs",
+    download: bool = True,
+    interpolate_limit: int = 4,
+) -> xr.Dataset:
+    """Merge OMNI solar-wind / geomagnetic drivers onto a TEC dataset.
+
+    Each requested driver (see :data:`OMNI_DRIVER_SPECS` for the friendly names)
+    is read from the pre-aligned 15-minute OMNIWeb CSVs, snapped onto ``ds``'s
+    ``time_dim`` timestamps, and added as a ``[time]``-shaped data variable named
+    after the friendly key. ``xarray_window_to_pyg_data`` then broadcasts every
+    such scalar series to all spatial nodes as extra input channels, appended
+    *after* the TEC history so ``tecmap`` stays feature index 0 for the residual
+    anchor.
+
+    Alignment is leakage-safe by construction: windowing later restricts every
+    feature -- TEC and drivers alike -- to the input history slice ``[anchor -
+    history + 1, anchor]``, so no driver value from the forecast window is ever
+    seen. Small internal gaps are linearly interpolated (up to
+    ``interpolate_limit`` steps); larger gaps and series edges are left NaN for
+    ``impute_missing_linear`` + the validity masks to handle.
+    """
+
+    driver_vars = list(driver_vars)
+    if not driver_vars:
+        return ds
+
+    unknown = [name for name in driver_vars if name not in OMNI_DRIVER_SPECS]
+    if unknown:
+        raise KeyError(
+            f"unknown driver variable(s) {unknown}; "
+            f"available: {sorted(OMNI_DRIVER_SPECS)}"
+        )
+
+    timestamps = dataset_timestamps(ds, time_dim)
+    needed_files = {OMNI_DRIVER_SPECS[name][0] for name in driver_vars}
+    frames = {key: _read_omniweb_csv(key, omniweb_dir, download) for key in needed_files}
+
+    out = ds
+    for name in driver_vars:
+        file_key, column = OMNI_DRIVER_SPECS[name]
+        if column not in frames[file_key].columns:
+            raise KeyError(f"column {column!r} for driver {name!r} not found in {OMNIWEB_FILES[file_key]!r}")
+        aligned = _align_series_to_timestamps(frames[file_key][column], timestamps, interpolate_limit)
+        out = out.assign({name: (time_dim, aligned)})
+    return out
+
+
+def _read_omniweb_csv(file_key: str, omniweb_dir: str | Path | None, download: bool) -> pd.DataFrame:
+    """Load one OMNIWeb CSV (local if present, else fetch from the public bucket)."""
+
+    file_name = OMNIWEB_FILES[file_key]
+    local_path = Path(omniweb_dir) / file_name if omniweb_dir is not None else None
+    source: str | Path
+    if local_path is not None and local_path.exists():
+        source = local_path
+    elif download:
+        if local_path is not None:
+            local_path.parent.mkdir(parents=True, exist_ok=True)
+            urlretrieve(f"{OMNIWEB_S3_PREFIX}/{file_name}", local_path)
+            source = local_path
+        else:
+            source = f"{OMNIWEB_S3_PREFIX}/{file_name}"
+    else:
+        raise FileNotFoundError(
+            f"OMNIWeb file {file_name!r} not found under {omniweb_dir!r} and download=False"
+        )
+    return pd.read_csv(source, parse_dates=[OMNIWEB_TIME_COLUMN]).set_index(OMNIWEB_TIME_COLUMN)
+
+
+def _align_series_to_timestamps(
+    series: pd.Series,
+    timestamps: pd.DatetimeIndex,
+    interpolate_limit: int,
+) -> np.ndarray:
+    """Snap a native 15-min driver series onto the dataset's exact timestamps.
+
+    Uses a nearest-match within a half-cadence tolerance so identically-gridded
+    samples line up exactly while sub-minute jitter is tolerated; samples with no
+    OMNIWeb neighbour inside the tolerance become NaN (a genuine gap).
+    """
+
+    clean = series[~series.index.duplicated(keep="first")].sort_index()
+    target = pd.DatetimeIndex(timestamps)
+    aligned = clean.reindex(target, method="nearest", tolerance=pd.Timedelta("7min30s"))
+    if interpolate_limit and interpolate_limit > 0:
+        aligned = aligned.interpolate(method="linear", limit=interpolate_limit, limit_area="inside")
+    return aligned.to_numpy(dtype="float32")
 
 
 def valid_sequential_anchor_indices(
