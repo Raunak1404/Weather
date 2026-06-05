@@ -22,8 +22,15 @@ It beats the standard "assume nothing changes" baseline by **~20–35%** at ever
 
 ---
 
+## 🌍 Why it matters (and who needs it)
+
+TEC is the **single largest error source for single-frequency GPS/GNSS receivers** — the kind in virtually every phone, car, drone, and IoT tracker — so when it surges during a geomagnetic storm, position fixes can drift by meters. A few hours of lead time on a TEC disturbance lets operators react *before* the error lands: **GNSS/GPS providers** can push updated correction models, **aviation, surveying and precision agriculture** can defer accuracy-critical work, and **satellite, HF-radio and defense** communications can plan around signal degradation. To be clear, this is a **research prototype**, not an operational product: its "skill" means **measurably less wrong than assuming the ionosphere won't change** (the baseline operators fall back on today), not pinpoint accuracy, and it has so far been validated only on **solar-maximum storms**. But beating that persistence baseline on storms from unseen years and solar-cycle phases is exactly the bar space-weather forecasting is judged against — and that is the result this repo documents.
+
+---
+
 ## 📑 Table of Contents
 
+- [Why it matters (and who needs it)](#-why-it-matters-and-who-needs-it)
 - [Aim of the project](#-aim-of-the-project)
 - [What is TEC and why forecast it?](#-what-is-tec-and-why-forecast-it)
 - [Architecture](#-architecture)
@@ -253,22 +260,26 @@ Selecting the drivers model by the *same* rule that chose the baseline (best val
 
 ### 7. Does a longer (24 h) input history extend the horizon? (history-scaling A/B)
 
-§5 left an honest ceiling: beyond ~+3 h *neither* the graph nor the edge-free model beats persistence, because both **overshoot the 6-hour diurnal (day/night) swing** when they see only **2 h of history**. The obvious fix: let the model see a **full diurnal cycle — 24 h (96 steps)** of input. We tested it with a clean A/B that changes **only the history length** (both models trained to +6 h, hidden 96, 8 spatial layers, batch 8, seed 7, same pool): a **2 h-history control (h6)** vs a **24 h-history model (h24)**.
+§5 left an honest ceiling: beyond ~+3 h *neither* the graph nor the edge-free model beats persistence, because both **overshoot the 6-hour diurnal (day/night) swing** when they see only **2 h of history**. The obvious fix: let the model see a **full diurnal cycle — 24 h (96 steps)** of input. We tested it with a clean A/B that changes **only the history length** (both models trained to +6 h, hidden 96, 8 spatial layers, batch 8, **three seeds 7/8/9**, same pool): a **2 h-history control (h6)** vs a **24 h-history model (h24)**. Each seed reshuffles both the weight init and the train/val split, so the finding is reported as **mean ± std across the 3 seeds**.
 
-**It works at long range — but it's a trade, not a free win.** Skill vs persistence (held-out, **+ = beats persistence**):
+**It works at long range — robustly across seeds — but it's a trade, not a free win.** The crossover is the whole story:
+
+![Skill vs forecast horizon for 2 h vs 24 h input history, mean ± std over 3 seeds, averaged over the two solar-max storms](results/h24_history/skill_vs_horizon.png)
+
+Skill vs persistence (held-out, **mean of 3 seeds, + = beats persistence**; bold = better model at that cell):
 
 | Held-out skill vs persistence | +1h | +2h | +3h | +4h | +6h |
 |---|---|---|---|---|---|
-| **2023-Apr quiet** — h6 → **h24** | +14 → **−25** | +6 → −14 | +15 → +14 | +18 → **+31** | +22 → **+48** |
-| **2024-Jun quiet** — h6 → **h24** | +0 → **−80** | −25 → −69 | −17 → −24 | −20 → **−1** | **−24 → +25** |
-| **2024-Jun active** — h6 → **h24** | +10 → −23 | −1 → −17 | +3 → **+11** | +3 → **+26** | +1 → **+40** |
+| **2023-Apr quiet** — h6 → h24 | **+6** → −24 | **+6** → −7 | +13 → **+17** | +16 → **+34** | +21 → **+53** |
+| **2024-Jun quiet** — h6 → h24 | **−13** → −67 | **−24** → −49 | −23 → **−13** | −27 → **+10** | −28 → **+35** |
+| **2024-Jun active** — h6 → h24 | **+4** → −18 | **−0** → −7 | +1 → **+16** | +0 → **+31** | −0 → **+46** |
 
-- **The long-horizon overshoot is fixed (hypothesis confirmed).** 24 h history turns the +4h…+6h *losses* into clear **wins over persistence** on both solar-max storms — the standout cell is **2024-Jun +6h quiet, which swings from −24 % (loses) to +25 % (wins)**, and active +6h from +1 % to **+40 %**.
-- **…at the cost of short range.** h24 is **worse than persistence at +1h/+2h**. Both models share the +6 h objective and differ *only* in history length, so the regression is the **24 h history itself**: the GRU's final state is dominated by the long-range diurnal context, diluting the recent-trend signal a sharp +1h needs.
-- **Crossover ≈ +3h…+4h** — below it 2 h history wins, above it 24 h history wins. **History length should match the forecast horizon;** one model can't be best at both ends.
-- **Cross-regime (2017 low-TEC) still fails** for both, but 24 h history is **~10× less catastrophic** at +6h (quiet −292 % → −26 %).
+- **The long-horizon overshoot is fixed (hypothesis confirmed, and it replicates).** 24 h history turns the +4h…+6h *losses* into clear **wins over persistence** on both solar-max storms, with seed spread far below the effect: solar-max-average **+6h quiet +43.8 ± 6.6 %**, **active +38.4 ± 5.3 %**. The standout cell is **2024-Jun +6h quiet, which swings from −27.6 ± 5.8 % (loses) to +35.1 ± 9.2 % (wins)**; active +6h goes **−0.1 % → +46.0 ± 5.3 %**, and 2023-Apr +6h quiet **+21.2 % → +52.5 ± 4.0 %**. None of these std bands come near zero.
+- **…at the cost of short range — also robustly.** h24 is **worse than persistence at +1h/+2h** on every set and seed (solar-max-average quiet +1h **−45.7 ± 6.1 %**). Both models share the +6 h objective and differ *only* in history length, so the regression is the **24 h history itself**: the GRU's final state is dominated by the long-range diurnal context, diluting the recent-trend signal a sharp +1h needs.
+- **Crossover ≈ +3 h** — below it 2 h history wins, above it 24 h history wins (see the shaded band in the figure). **History length should match the forecast horizon;** one model can't be best at both ends.
+- **Cross-regime (2017 low-TEC) still fails** for both, but 24 h history is **far less catastrophic and reaches ≈ break-even at +6h** (quiet +6h: −292 ± 30 % → **+0.1 ± 22.6 %**; active −280 % → −72 %) — though with large seed spread there, so "much improved, still not a win".
 
-> **Takeaway:** seeing a full day of history **does** remove the diurnal overshoot and extends genuine skill out to **+6 h** on solar-max storms — confirming the §5 diagnosis — but it sacrifices the +1h nowcast. The useful lever is **horizon-matched history** (short for nowcasting, long for the +4–6 h band), or a horizon-weighted loss. Full per-horizon tables: [`results/SUMMARY_h24_history.md`](results/SUMMARY_h24_history.md).
+> **Takeaway:** seeing a full day of history **does** remove the diurnal overshoot and extends genuine skill out to **+6 h** on solar-max storms — confirming the §5 diagnosis, and now across 3 seeds — but it sacrifices the +1h nowcast. The useful lever is **horizon-matched history** (short for nowcasting, long for the +4–6 h band), or a horizon-weighted loss. Full per-horizon mean ± std tables: [`results/SUMMARY_h24_history.md`](results/SUMMARY_h24_history.md).
 
 ### 8. Key findings
 
@@ -278,7 +289,7 @@ Selecting the drivers model by the *same* rule that chose the baseline (best val
 > 4. **More data → robustness, not raw accuracy.** The multi-year model degrades more gracefully and generalizes to extreme unseen storms.
 > 5. **Honest weak spot:** the hardest case — a 1-hour storm forecast in an unfamiliar solar era — only marginally beats persistence (+9%).
 > 6. **The graph's value scales with horizon (controlled ablation).** It adds ~nothing at ≤1 h — an edge-free GRU + residual model is equivalent — but wins at *every* held-out horizon in the +2–4 h transport band, where plasma physically moves between cells.
-> 7. **Useful range depends on input history (clean A/B).** With 2 h of history, skill is strongest at +15–60 min and fades by ~+3 h (the diurnal overshoot). Feeding a **full 24 h of history extends genuine skill out to +6 h** on solar-max storms (2024-Jun +6h quiet swings −24 % → **+25 %**) — but it *sacrifices* the +1h nowcast. **History length should match the forecast horizon** (Finding §7).
+> 7. **Useful range depends on input history (clean A/B, 3 seeds).** With 2 h of history, skill is strongest at +15–60 min and fades by ~+3 h (the diurnal overshoot). Feeding a **full 24 h of history extends genuine skill out to +6 h** on solar-max storms (2024-Jun +6h quiet swings −28 % → **+35 ± 9 %**, mean ± std over 3 seeds) — but it *sacrifices* the +1h nowcast. **History length should match the forecast horizon** (Finding §7).
 > 8. **Solar/geomagnetic driver inputs did *not* help (clean A/B).** Appending five global OMNI drivers (Bz, By, Vsw, SYM-H, AE) lowered mean held-out skill from +23.8% to +4.6% and never beat the TEC-only model on any of 24 cells — the residual TEC trajectory already encodes what the drivers would say. An honest negative result, not a code bug (see Finding §6).
 
 ---

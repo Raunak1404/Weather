@@ -1,0 +1,57 @@
+HELD-OUT evaluation on 11 files: 2023-04-18..2023-04-28
+loaded checkpoints/h24_graph_b8_seed9/checkpoint_epoch_45.pt (epoch 44) | input_features=1 drivers=[]
+
+samples=937 labels={'active': 480, 'quiet': 457}
+
+prediction range: [0.00, 167.19] TECU; negative predictions: 0/58288896
+Per-horizon MAPE (model vs persistence):
+  quiet (n=457):
+    + 15min  model= 8.324%  persist= 6.717%  skill=-23.9%
+    + 30min  model=16.176%  persist=13.760%  skill=-17.6%
+    + 45min  model=23.650%  persist=21.031%  skill=-12.5%
+    + 60min  model=36.039%  persist=28.606%  skill=-26.0%
+    + 75min  model=44.207%  persist=36.576%  skill=-20.9%
+    + 90min  model=52.879%  persist=44.985%  skill=-17.5%
+    +105min  model=61.567%  persist=53.944%  skill=-14.1%
+    +120min  model=67.757%  persist=63.288%  skill= -7.1%
+    +135min  model=72.474%  persist=72.808%  skill= +0.5%
+    +150min  model=78.222%  persist=82.584%  skill= +5.3%
+    +165min  model=83.171%  persist=92.508%  skill=+10.1%
+    +180min  model=84.893%  persist=102.712%  skill=+17.3%
+    +195min  model=90.147%  persist=113.225%  skill=+20.4%
+    +210min  model=94.753%  persist=124.017%  skill=+23.6%
+    +225min  model=94.660%  persist=135.225%  skill=+30.0%
+    +240min  model=97.629%  persist=146.814%  skill=+33.5%
+    +255min  model=96.753%  persist=158.687%  skill=+39.0%
+    +270min  model=99.498%  persist=170.759%  skill=+41.7%
+    +285min  model=103.819%  persist=182.799%  skill=+43.2%
+    +300min  model=106.995%  persist=194.906%  skill=+45.1%
+    +315min  model=105.917%  persist=206.989%  skill=+48.8%
+    +330min  model=108.339%  persist=219.244%  skill=+50.6%
+    +345min  model=109.811%  persist=231.373%  skill=+52.5%
+    +360min  model=112.142%  persist=243.057%  skill=+53.9%
+  active (n=480):
+    + 15min  model=11.932%  persist= 8.103%  skill=-47.3%
+    + 30min  model=24.478%  persist=17.329%  skill=-41.3%
+    + 45min  model=37.452%  persist=27.546%  skill=-36.0%
+    + 60min  model=58.896%  persist=38.614%  skill=-52.5%
+    + 75min  model=72.181%  persist=50.016%  skill=-44.3%
+    + 90min  model=88.306%  persist=61.842%  skill=-42.8%
+    +105min  model=101.018%  persist=74.338%  skill=-35.9%
+    +120min  model=112.948%  persist=87.457%  skill=-29.1%
+    +135min  model=121.561%  persist=101.090%  skill=-20.3%
+    +150min  model=131.819%  persist=115.123%  skill=-14.5%
+    +165min  model=142.663%  persist=129.335%  skill=-10.3%
+    +180min  model=146.572%  persist=143.657%  skill= -2.0%
+    +195min  model=155.592%  persist=158.271%  skill= +1.7%
+    +210min  model=163.995%  persist=173.142%  skill= +5.3%
+    +225min  model=166.267%  persist=187.945%  skill=+11.5%
+    +240min  model=171.988%  persist=202.533%  skill=+15.1%
+    +255min  model=171.766%  persist=216.832%  skill=+20.8%
+    +270min  model=177.385%  persist=230.633%  skill=+23.1%
+    +285min  model=185.510%  persist=243.979%  skill=+24.0%
+    +300min  model=191.626%  persist=256.563%  skill=+25.3%
+    +315min  model=191.579%  persist=268.652%  skill=+28.7%
+    +330min  model=196.092%  persist=280.093%  skill=+30.0%
+    +345min  model=198.440%  persist=291.030%  skill=+31.8%
+    +360min  model=203.689%  persist=301.899%  skill=+32.5%
