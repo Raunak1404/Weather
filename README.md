@@ -1,6 +1,8 @@
 <div align="center">
 
-# 🛰️ Ionospheric TEC Forecasting with a Physics-Informed ST-GNN
+# 🛰️ IonCast
+
+### Ionospheric TEC Forecasting with a Physics-Informed ST-GNN
 
 **A spatio-temporal graph neural network that forecasts global ionospheric Total Electron Content (TEC) up to one hour ahead — constrained by the plasma-continuity equation and benchmarked against a strong persistence baseline.**
 
